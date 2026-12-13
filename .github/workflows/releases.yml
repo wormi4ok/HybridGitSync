@@ -43,11 +43,11 @@ jobs:
               id: create_release
               uses: softprops/action-gh-release@v2
               with:
-                  tag_name: ${{ github.ref }}
+                  tag_name: ${{ github.ref_name }}
                   name: ${{ github.ref_name }}
                   generate_release_notes: true
                   draft: false
-                  prerelease: false
+                  prerelease: true
                   files: |
                       main.js
                       manifest.json
