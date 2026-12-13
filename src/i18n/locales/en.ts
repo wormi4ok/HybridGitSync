@@ -209,7 +209,7 @@ export default {
   'settings.showNotificationsDesc': 'Show notice on sync success/failure',
   'settings.lfs': 'Git LFS',
   'settings.lfsEnabled': 'Enable Git LFS',
-  'settings.lfsEnabledDesc': 'Sync LFS-tracked files as real content (GitHub API backend). When off, pointer files are left as text.',
+  'settings.lfsEnabledDesc': 'Sync LFS-tracked files as real content (GitHub and Forgejo API backends). When off, pointer files are left as text.',
   'settings.lfsMaxSize': 'Max LFS file size (MB)',
   'settings.lfsMaxSizeDesc': 'Skip LFS files larger than this to avoid running out of memory on mobile',
   'settings.gitignore': '.gitignore Rules',

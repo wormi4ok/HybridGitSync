@@ -18,6 +18,23 @@ import { TempFileManager } from '../utils/temp-file';
 
 export type ApiProvider = 'github' | 'gitlab' | 'gitea' | 'forgejo' | 'gitee';
 
+interface PushItem {
+  path: string;
+  content: string | ArrayBuffer;
+  isBinary: boolean;
+  contentHash: string;
+  remoteSha: string;
+}
+
+interface PendingLfsObject {
+  oid: string;
+  size: number;
+  data: ArrayBuffer;
+  path: string;
+}
+
+type SkippedFile = { path: string; size: number; reason: string };
+
 interface ApiConfig {
   provider: ApiProvider;
   token: string;
@@ -25,7 +42,7 @@ interface ApiConfig {
   branch: string;     // default branch
   baseUrl?: string;   // custom API endpoint for self-hosted
   commitMessage?: string; // commit message template with {{date}} and {{path}}
-  lfsEnabled?: boolean;        // resolve/transfer LFS objects (GitHub only)
+  lfsEnabled?: boolean;        // resolve/transfer LFS objects (GitHub, Forgejo)
   lfsMaxFileSizeMB?: number;   // per-file cap for LFS transfer
 }
 
@@ -174,18 +191,22 @@ export class ApiBackend extends SyncBackend {
     }
   }
 
-  // ===== Git LFS helpers (GitHub only) =====
+  // ===== Git LFS helpers (GitHub, Forgejo) =====
+
+  private get lfsSupported(): boolean {
+    return this.config.provider === 'github' || this.config.provider === 'forgejo';
+  }
 
   /** True when LFS transfer/resolution is active for this backend. */
   private get lfsActive(): boolean {
-    return this.config.provider === 'github'
+    return this.lfsSupported
       && this.config.lfsEnabled !== false
       && this.gitAttrs.hasLfsPatterns();
   }
 
   /** True if `path` matches a filter=lfs rule (regardless of the toggle). */
   isLfsPath(path: string): boolean {
-    return this.config.provider === 'github' && this.gitAttrs.isLfsTracked(path);
+    return this.lfsSupported && this.gitAttrs.isLfsTracked(path);
   }
 
   private lfsMaxBytes(): number {
@@ -200,7 +221,7 @@ export class ApiBackend extends SyncBackend {
     } else if (base.startsWith('http://api.')) {
       base = 'http://' + base.slice('http://api.'.length);
     }
-    base = base.replace(/\/api\/v3$/, '');
+    base = base.replace(/\/api\/v[13]$/, '');
     return `${base}/${this.config.repo}.git/info/lfs`;
   }
 
@@ -222,12 +243,77 @@ export class ApiBackend extends SyncBackend {
   }
 
   /**
+   * Read one file for a batch push. An LFS-tracked file becomes its pointer
+   * text and its bytes are queued in `pendingLfs`; null means it was skipped.
+   */
+  private async readFileForPush(
+    path: string,
+    skippedFiles: SkippedFile[],
+    pendingLfs: PendingLfsObject[]
+  ): Promise<PushItem | null> {
+    if (this.isLfsPath(path)) {
+      const bytes = await this.vault.adapter.readBinary(path);
+      const asText = bytes.byteLength <= 1024 ? new TextDecoder().decode(bytes) : null;
+      const existingPtr = asText ? parseLfsPointer(asText) : null;
+
+      if (existingPtr) {
+        // Decision #9: already a pointer — commit as-is
+        const pointerText = asText as string;
+        const pointerSha = await this.gitBlobSha1(pointerText);
+        return { path, content: pointerText, isBinary: false, contentHash: pointerSha, remoteSha: pointerSha };
+      }
+
+      if (!this.lfsActive) {
+        skippedFiles.push({ path, size: bytes.byteLength, reason: t('file.lfsDisabledReason') });
+        return null;
+      }
+
+      const oid = await sha256Hex(bytes);
+      const pointerText = formatLfsPointer(oid, bytes.byteLength);
+      pendingLfs.push({ oid, size: bytes.byteLength, data: bytes, path });
+      return { path, content: pointerText, isBinary: false, contentHash: oid, remoteSha: await this.gitBlobSha1(pointerText) };
+    }
+
+    const isBinary = isBinaryFile(path);
+    const content = isBinary
+      ? await this.vault.adapter.readBinary(path)
+      : await this.vault.adapter.read(path);
+    const contentHash = isBinary
+      ? await this.gitBlobSha1Binary(content as ArrayBuffer)
+      : await this.gitBlobSha1(content as string);
+    return { path, content, isBinary, contentHash, remoteSha: contentHash };
+  }
+
+  /**
+   * Upload queued LFS objects before their pointers are committed. Returns the
+   * paths whose upload failed; those are reported as skipped, not committed.
+   */
+  private async uploadPendingLfs(pendingLfs: PendingLfsObject[], skippedFiles: SkippedFile[]): Promise<Set<string>> {
+    const lfsFailed = new Set<string>();
+    for (const obj of pendingLfs) {
+      try {
+        await this.getLfsClient().upload(obj.oid, obj.size, obj.data);
+      } catch (e) {
+        lfsFailed.add(obj.path);
+        const reason = getErrorMessage(e);
+        this.logger.warn(`LFS upload failed for ${obj.path}:`, reason);
+        skippedFiles.push({
+          path: obj.path,
+          size: obj.size,
+          reason: t('file.lfsUploadFailedReason', { message: reason }),
+        });
+      }
+    }
+    return lfsFailed;
+  }
+
+  /**
    * Load .gitattributes rules (root + nested) from local and/or remote, then
    * silently un-ignore .gitattributes if LFS patterns are in use. Must run
    * before shouldIgnore filters that would drop .gitattributes.
    */
   private async loadGitAttributes(remoteMap?: Map<string, string>): Promise<void> {
-    if (this.config.provider !== 'github' || this.config.lfsEnabled === false) {
+    if (!this.lfsSupported || this.config.lfsEnabled === false) {
       return;
     }
 
@@ -1494,77 +1580,13 @@ export class ApiBackend extends SyncBackend {
               this.log(`Processing batch ${batchIndex + 1}/${batches.length} (${batch.length} files)`);
 
               // Read file contents
-              const filesWithContent: {
-                path: string;
-                content: string | ArrayBuffer;
-                isBinary: boolean;
-                contentHash: string;
-                remoteSha: string;
-              }[] = [];
-              const pendingLfs: Array<{ oid: string; size: number; data: ArrayBuffer; path: string }> = [];
+              const filesWithContent: PushItem[] = [];
+              const pendingLfs: PendingLfsObject[] = [];
 
               for (const file of batch) {
                 try {
-                  if (this.isLfsPath(file.path)) {
-                    const bytes = await this.vault.adapter.readBinary(file.path);
-                    const asText = bytes.byteLength <= 1024 ? new TextDecoder().decode(bytes) : null;
-                    const existingPtr = asText ? parseLfsPointer(asText) : null;
-
-                    if (existingPtr) {
-                      // Decision #9: already a pointer — commit as-is
-                      const pointerText = asText as string;
-                      filesWithContent.push({
-                        path: file.path,
-                        content: pointerText,
-                        isBinary: false,
-                        contentHash: await this.gitBlobSha1(pointerText),
-                        remoteSha: await this.gitBlobSha1(pointerText),
-                      });
-                      continue;
-                    }
-
-                    if (!this.lfsActive) {
-                      skippedFiles.push({
-                        path: file.path,
-                        size: bytes.byteLength,
-                        reason: t('file.lfsDisabledReason'),
-                      });
-                      continue;
-                    }
-
-                    const oid = await sha256Hex(bytes);
-                    const pointerText = formatLfsPointer(oid, bytes.byteLength);
-                    filesWithContent.push({
-                      path: file.path,
-                      content: pointerText,
-                      isBinary: false,
-                      contentHash: oid,
-                      remoteSha: await this.gitBlobSha1(pointerText),
-                    });
-                    pendingLfs.push({ oid, size: bytes.byteLength, data: bytes, path: file.path });
-                    continue;
-                  }
-
-                  const isBinary = isBinaryFile(file.path);
-                  let content: string | ArrayBuffer;
-
-                  if (isBinary) {
-                    content = await this.vault.adapter.readBinary(file.path);
-                  } else {
-                    content = await this.vault.adapter.read(file.path);
-                  }
-
-                  const contentHash = isBinary
-                    ? await this.gitBlobSha1Binary(content as ArrayBuffer)
-                    : await this.gitBlobSha1(content as string);
-
-                  filesWithContent.push({
-                    path: file.path,
-                    content,
-                    isBinary,
-                    contentHash,
-                    remoteSha: contentHash,
-                  });
+                  const item = await this.readFileForPush(file.path, skippedFiles, pendingLfs);
+                  if (item) filesWithContent.push(item);
                 } catch (e) {
                   errors.push(`read ${file.path}: ${getErrorMessage(e)}`);
                 }
@@ -1579,21 +1601,7 @@ export class ApiBackend extends SyncBackend {
               // the whole sync: one unreachable object-storage endpoint must
               // not block unrelated notes from syncing. The file stays out
               // of the commit, so no pointer is ever left dangling.
-              const lfsFailed = new Set<string>();
-              for (const obj of pendingLfs) {
-                try {
-                  await this.getLfsClient().upload(obj.oid, obj.size, obj.data);
-                } catch (e) {
-                  lfsFailed.add(obj.path);
-                  const reason = getErrorMessage(e);
-                  this.logger.warn(`LFS upload failed for ${obj.path}:`, reason);
-                  skippedFiles.push({
-                    path: obj.path,
-                    size: obj.size,
-                    reason: t('file.lfsUploadFailedReason', { message: reason }),
-                  });
-                }
-              }
+              const lfsFailed = await this.uploadPendingLfs(pendingLfs, skippedFiles);
               const commitItems = filesWithContent.filter(f => !lfsFailed.has(f.path));
               if (commitItems.length === 0) continue;
 
@@ -1645,45 +1653,36 @@ export class ApiBackend extends SyncBackend {
               this.log(`Processing batch ${batchIndex + 1}/${batches.length} (${batch.length} files)`);
 
               // Read file contents
-              const filesWithContent: { path: string; content: string | ArrayBuffer; isBinary: boolean; contentHash: string }[] = [];
+              const filesWithContent: PushItem[] = [];
+              const pendingLfs: PendingLfsObject[] = [];
               for (const file of batch) {
                 try {
-                  const isBinary = isBinaryFile(file.path);
-                  let content: string | ArrayBuffer;
-
-                  if (isBinary) {
-                    content = await this.vault.adapter.readBinary(file.path);
-                  } else {
-                    content = await this.vault.adapter.read(file.path);
-                  }
-
-                  const contentHash = isBinary
-                    ? await this.gitBlobSha1Binary(content as ArrayBuffer)
-                    : await this.gitBlobSha1(content as string);
-
-                  filesWithContent.push({ path: file.path, content, isBinary, contentHash });
+                  const item = await this.readFileForPush(file.path, skippedFiles, pendingLfs);
+                  if (item) filesWithContent.push(item);
                 } catch (e) {
                   errors.push(`read ${file.path}: ${getErrorMessage(e)}`);
                 }
               }
 
-              if (filesWithContent.length === 0) continue;
+              const lfsFailed = await this.uploadPendingLfs(pendingLfs, skippedFiles);
+              const commitItems = filesWithContent.filter(f => !lfsFailed.has(f.path));
+              if (commitItems.length === 0) continue;
 
               const commitMessage = this.buildCommitMessage();
 
               const result = await this.uploadFilesWithContentsApi(
-                filesWithContent.map(f => ({ path: f.path, content: f.content, isBinary: f.isBinary })),
+                commitItems.map(f => ({ path: f.path, content: f.content, isBinary: f.isBinary })),
                 commitMessage
               );
 
               if (result.success) {
-                for (const file of filesWithContent) {
+                for (const file of commitItems) {
                   this.stateManager.setFileState(file.path, file.contentHash);
-                  this.stateManager.setRemoteSha(file.path, file.contentHash);
+                  this.stateManager.setRemoteSha(file.path, file.remoteSha);
                   pushedThisSync.add(file.path);
                   pushed++;
                 }
-                this.log(`Batch ${batchIndex + 1} complete (Contents API): ${filesWithContent.length} files pushed`);
+                this.log(`Batch ${batchIndex + 1} complete (Contents API): ${commitItems.length} files pushed`);
               } else {
                 errors.push(`batch ${batchIndex + 1}: ${result.error}`);
               }
@@ -2062,10 +2061,10 @@ export class ApiBackend extends SyncBackend {
         content = data.content;
       }
 
-      // Git LFS pointer detection (GitHub only). A pointer is ~130 bytes, so
+      // Git LFS pointer detection (GitHub, Forgejo). A pointer is ~130 bytes, so
       // the Contents API returns it inline even for "binary" extensions —
       // without this check the pointer text would be written into the vault.
-      if (this.config.provider === 'github') {
+      if (this.lfsSupported) {
         let candidateText: string | null = null;
         if (typeof content === 'string') {
           candidateText = content;

@@ -209,7 +209,7 @@ export default {
   'settings.showNotificationsDesc': '同步成功/失败时显示通知',
   'settings.lfs': 'Git LFS',
   'settings.lfsEnabled': '启用 Git LFS',
-  'settings.lfsEnabledDesc': '将 LFS 跟踪的文件按真实内容同步（GitHub API 后端）。关闭时指针文件按文本处理。',
+  'settings.lfsEnabledDesc': '将 LFS 跟踪的文件按真实内容同步（GitHub 和 Forgejo API 后端）。关闭时指针文件按文本处理。',
   'settings.lfsMaxSize': 'LFS 单文件上限（MB）',
   'settings.lfsMaxSizeDesc': '超过此大小的 LFS 文件将被跳过，避免移动端内存不足',
   'settings.gitignore': '.gitignore 规则',
