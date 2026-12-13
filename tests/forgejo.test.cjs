@@ -202,3 +202,54 @@ test('Forgejo settings render selection, localized URL hint and preserve persist
     assert.equal(plugin.settings.apiProvider, 'forgejo');
   }
 });
+
+const lfsPointer = (oid, size) => `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${size}\n`;
+
+test('Forgejo resolves LFS pointers against its /info/lfs endpoint; Gitea keeps them as plain files', async () => {
+  assert.equal(backend('forgejo', 'https://git.example.test/api/v1').lfsEndpoint(), 'https://git.example.test/owner/repo.git/info/lfs');
+  assert.equal(backend('github').lfsEndpoint(), 'https://github.com/owner/repo.git/info/lfs');
+  const pointer = lfsPointer('a'.repeat(64), 3);
+  for (const provider of ['forgejo', 'gitea']) {
+    const api = backend(provider);
+    mockRoutes(api, { '/repos/owner/repo/contents/a.png?ref=main': {
+      type: 'file', encoding: 'base64', content: btoa(pointer), sha: 'blob', size: pointer.length,
+    } });
+    const file = await api.getFile('a.png', { resolveLfs: false });
+    assert.deepEqual(file.lfs, provider === 'forgejo' ? { oid: 'a'.repeat(64), size: 3 } : undefined);
+  }
+});
+
+test('Forgejo push uploads LFS bytes through the batch API before committing the pointer', async () => {
+  const api = backend('forgejo', 'https://git.example.test');
+  api.gitAttrs.addRules('*.png filter=lfs diff=lfs merge=lfs -text', '');
+  const bytes = new TextEncoder().encode('png').buffer;
+  api.vault = { ...vault, adapter: { readBinary: async () => bytes } };
+  const oid = require('node:crypto').createHash('sha256').update('png').digest('hex');
+  const skipped = [];
+  const pending = [];
+  const item = await api.readFileForPush('a.png', skipped, pending);
+  assert.equal(item.content, lfsPointer(oid, 3));
+  assert.equal(item.contentHash, oid);
+  assert.equal(pending.length, 1);
+
+  const original = obsidian.requestUrl;
+  requests = [];
+  obsidian.requestUrl = async (req) => {
+    requests.push(req);
+    return req.url.endsWith('/objects/batch')
+      ? { status: 200, json: { objects: [{ oid, size: 3, actions: { upload: {
+        href: `https://git.example.test/owner/repo.git/info/lfs/objects/${oid}`, header: { Authorization: 'Basic server' },
+      } } }] } }
+      : { status: 200, arrayBuffer: new ArrayBuffer(0) };
+  };
+  try {
+    assert.deepEqual([...await api.uploadPendingLfs(pending, skipped)], []);
+  } finally {
+    obsidian.requestUrl = original;
+  }
+  assert.equal(requests[0].url, 'https://git.example.test/owner/repo.git/info/lfs/objects/batch');
+  assert.equal(requests[0].headers.Authorization, `Basic ${btoa('x-access-token:test-secret')}`);
+  assert.equal(requests[1].method, 'PUT');
+  assert.equal(requests[1].headers.Authorization, 'Basic server');
+  assert.deepEqual(skipped, []);
+});
