@@ -253,3 +253,27 @@ test('Forgejo push uploads LFS bytes through the batch API before committing the
   assert.equal(requests[1].headers.Authorization, 'Basic server');
   assert.deepEqual(skipped, []);
 });
+
+test('local hashing reuses cached hashes for files whose mtime and size are unchanged', async () => {
+  const api = backend('forgejo', 'https://git.example.test');
+  const files = { 'a.md': { text: 'alpha', mtime: 1 }, 'b.md': { text: 'beta', mtime: 1 } };
+  const reads = [];
+  api.vault = { ...vault, adapter: {
+    stat: async (path) => ({ type: 'file', mtime: files[path].mtime, size: files[path].text.length }),
+    read: async (path) => { reads.push(path); return files[path].text; },
+  } };
+  const blobSha = (text) => require('node:crypto').createHash('sha1')
+    .update(`blob ${Buffer.byteLength(text)}\0${text}`).digest('hex');
+
+  const first = await api.hashLocalFiles(['a.md', 'b.md']);
+  assert.deepEqual(reads, ['a.md', 'b.md']);
+  assert.equal(first.get('a.md'), blobSha('alpha'));
+
+  files['b.md'] = { text: 'beta!', mtime: 2 };
+  reads.length = 0;
+  const second = await api.hashLocalFiles(['a.md', 'b.md']);
+  assert.deepEqual(reads, ['b.md']);
+  assert.deepEqual([...second.keys()], ['a.md', 'b.md']);
+  assert.equal(second.get('a.md'), blobSha('alpha'));
+  assert.equal(second.get('b.md'), blobSha('beta!'));
+});

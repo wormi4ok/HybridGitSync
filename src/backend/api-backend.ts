@@ -1,6 +1,6 @@
 import { requestUrl, RequestUrlParam, RequestUrlResponse, Vault } from 'obsidian';
 import { SyncBackend, SyncResult, SyncStatus, FileChange } from './base';
-import { SyncStateManager } from '../sync/state';
+import { SyncStateManager, LocalHashEntry } from '../sync/state';
 import { GitignoreRules, ensureGitAttributesUnignored } from '../utils/gitignore';
 import { GitAttributesRules } from '../utils/gitattributes';
 import {
@@ -150,6 +150,7 @@ export class ApiBackend extends SyncBackend {
   private tempFileManager: TempFileManager;
   private gitAttrs: GitAttributesRules;
   private lfsClient: GitHubLfsClient | null;
+  private verified = false;
 
   constructor(vault: Vault, config: ApiConfig, gitignore?: GitignoreRules, debug: boolean = false) {
     super();
@@ -312,31 +313,18 @@ export class ApiBackend extends SyncBackend {
    * silently un-ignore .gitattributes if LFS patterns are in use. Must run
    * before shouldIgnore filters that would drop .gitattributes.
    */
-  private async loadGitAttributes(remoteMap?: Map<string, string>): Promise<void> {
+  private async loadGitAttributes(remoteMap?: Map<string, string>, localPaths?: string[]): Promise<void> {
     if (!this.lfsSupported || this.config.lfsEnabled === false) {
       return;
     }
 
     const candidates = new Set<string>();
 
-    // Local walk: deliberately does NOT filter by shouldIgnore — the default
+    // Local files are deliberately NOT filtered by shouldIgnore — the default
     // .* rule is exactly what hides .gitattributes from us.
-    const collectLocal = async (dir: string): Promise<void> => {
-      let listing: { files: string[]; folders: string[] };
-      try {
-        listing = await this.vault.adapter.list(dir);
-      } catch {
-        return;
-      }
-      for (const file of listing.files) {
-        const name = file.split('/').pop();
-        if (name === '.gitattributes') candidates.add(file);
-      }
-      for (const folder of listing.folders) {
-        await collectLocal(folder);
-      }
-    };
-    await collectLocal('');
+    for (const file of localPaths ?? await this.walkLocal('').catch(() => [])) {
+      if (file.split('/').pop() === '.gitattributes') candidates.add(file);
+    }
 
     if (remoteMap) {
       for (const path of remoteMap.keys()) {
@@ -386,6 +374,7 @@ export class ApiBackend extends SyncBackend {
   }
 
   async isAvailable(): Promise<boolean> {
+    if (this.verified) return true;
     try {
       let repoInfo: RepoInfo;
       if (this.config.provider === 'gitlab') {
@@ -404,6 +393,7 @@ export class ApiBackend extends SyncBackend {
         this.log(`Auto-detecting branch: → ${repoInfo.default_branch}`);
         this.config.branch = repoInfo.default_branch;
       }
+      this.verified = true;
       return true;
     } catch (error) {
       console.error('[HybridGitSync] Backend availability check failed:', getErrorMessage(error));
@@ -924,7 +914,7 @@ export class ApiBackend extends SyncBackend {
     }
   }
 
-  async sync(): Promise<SyncResult> {
+  async sync(prefetched?: { tree: Map<string, string>; headSha: string }): Promise<SyncResult> {
     try {
       let pulled = 0;
       let pushed = 0;
@@ -944,7 +934,7 @@ export class ApiBackend extends SyncBackend {
       let remoteMap: Map<string, string>;
       let currentHeadSha: string;
       try {
-        const result = await this.getRemoteTree();
+        const result = prefetched ?? await this.getRemoteTree();
         remoteMap = result.tree;
         currentHeadSha = result.headSha;
         this.log('Remote files:', remoteMap.size);
@@ -961,7 +951,8 @@ export class ApiBackend extends SyncBackend {
 
       // Load .gitattributes before any shouldIgnore filtering (LFS patterns
       // also un-ignore .gitattributes itself in the default gitignore)
-      await this.loadGitAttributes(remoteMap);
+      const localPaths = await this.walkLocal('');
+      await this.loadGitAttributes(remoteMap, localPaths);
 
       // ===== Remote reset protection =====
       // An empty or rewritten remote combined with a non-empty local cache
@@ -1153,23 +1144,7 @@ export class ApiBackend extends SyncBackend {
       }
 
       // Step 5: Get current local file list with content hash
-      const localFiles = await this.listLocalFiles('');
-      const localMap = new Map<string, string>(); // path -> content hash
-      for (const path of localFiles) {
-        try {
-          if (this.isLfsPath(path)) {
-            // LFS content identity is the sha256 of the real bytes
-            const content = await this.vault.adapter.readBinary(path);
-            localMap.set(path, await sha256Hex(content));
-          } else if (isBinaryFile(path)) {
-            const content = await this.vault.adapter.readBinary(path);
-            localMap.set(path, await this.gitBlobSha1Binary(content));
-          } else {
-            const content = await this.vault.adapter.read(path);
-            localMap.set(path, await this.gitBlobSha1(content));
-          }
-        } catch { /* skip files that can't be read */ }
-      }
+      const localMap = await this.hashLocalFiles(localPaths.filter(path => !this.shouldIgnore(path)));
       this.log('Local files:', localMap.size);
 
       // Step 5.5: Apply renames locally (after localMap is built)
@@ -3284,26 +3259,69 @@ export class ApiBackend extends SyncBackend {
   }
 
   private async listLocalFiles(path: string): Promise<string[]> {
-    const results: string[] = [];
-    const listing = await this.vault.adapter.list(path);
-    this.log('Scanning:', path || '/', '→', listing.files.length, 'files,', listing.folders.length, 'folders');
-    this.log('Files:', listing.files);
-    this.log('Folders:', listing.folders);
+    return (await this.walkLocal(path)).filter(file => !this.shouldIgnore(file));
+  }
 
-    for (const file of listing.files) {
-      if (!this.shouldIgnore(file)) {
-        results.push(file);
+  /** All files under non-ignored folders; files themselves are not filtered. */
+  private async walkLocal(dir: string): Promise<string[]> {
+    const listing = await this.vault.adapter.list(dir);
+    const nested = await Promise.all(
+      listing.folders.filter(folder => !this.shouldIgnore(folder)).map(folder => this.walkLocal(folder))
+    );
+    return [...listing.files, ...nested.flat()];
+  }
+
+  /**
+   * Content hash per local file. Files whose mtime/size match the previous
+   * sync reuse the cached hash instead of being read and hashed again.
+   */
+  private async hashLocalFiles(paths: string[]): Promise<Map<string, string>> {
+    const hashes: Array<string | undefined> = new Array(paths.length);
+    const nextCache: Record<string, LocalHashEntry> = {};
+    let next = 0;
+    let rehashed = 0;
+
+    const worker = async (): Promise<void> => {
+      while (next < paths.length) {
+        const i = next++;
+        const path = paths[i];
+        try {
+          const lfs = this.isLfsPath(path);
+          const stat = await this.vault.adapter.stat(path);
+          const stamp = stat ? `${stat.mtime}:${stat.size}:${lfs ? 'lfs' : 'git'}` : '';
+          const cached = this.stateManager.getLocalHash(path);
+          let hash = stamp && cached?.stamp === stamp ? cached.hash : undefined;
+          if (!hash) {
+            hash = await this.hashLocalFile(path, lfs);
+            rehashed++;
+          }
+          hashes[i] = hash;
+          if (stamp) nextCache[path] = { stamp, hash };
+        } catch { /* skip files that can't be read */ }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: 8 }, worker));
 
-    for (const dir of listing.folders) {
-      if (!this.shouldIgnore(dir)) {
-        const subFiles = await this.listLocalFiles(dir);
-        results.push(...subFiles);
-      }
-    }
+    this.stateManager.setLocalHashes(nextCache);
+    this.log('Local hashes: rehashed', rehashed, 'of', paths.length);
 
-    return results;
+    const localMap = new Map<string, string>();
+    paths.forEach((path, i) => {
+      const hash = hashes[i];
+      if (hash) localMap.set(path, hash);
+    });
+    return localMap;
+  }
+
+  private async hashLocalFile(path: string, lfs: boolean): Promise<string> {
+    if (lfs) {
+      // LFS content identity is the sha256 of the real bytes
+      return sha256Hex(await this.vault.adapter.readBinary(path));
+    }
+    if (isBinaryFile(path)) {
+      return this.gitBlobSha1Binary(await this.vault.adapter.readBinary(path));
+    }
+    return this.gitBlobSha1(await this.vault.adapter.read(path));
   }
 
   private shouldIgnore(path: string): boolean {

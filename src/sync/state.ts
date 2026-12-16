@@ -9,6 +9,12 @@ export interface SyncState {
   remoteShas: Record<string, string>; // path -> remote git blob SHA (cached)
   lastSyncHeadSha?: string; // HEAD SHA at last sync, for compare API rename detection
   repoId?: string; // backend identity (provider|baseUrl|repo|branch) the cache belongs to
+  localHashes?: Record<string, LocalHashEntry>;
+}
+
+export interface LocalHashEntry {
+  stamp: string;
+  hash: string;
 }
 
 /**
@@ -64,6 +70,7 @@ export class SyncStateManager {
         remoteShas: parsed.remoteShas ?? {},
         ...(typeof parsed.lastSyncHeadSha === 'string' ? { lastSyncHeadSha: parsed.lastSyncHeadSha } : {}),
         ...(typeof parsed.repoId === 'string' ? { repoId: parsed.repoId } : {}),
+        ...(parsed.localHashes ? { localHashes: parsed.localHashes } : {}),
       };
     } catch {
       // No state file yet or corrupted - start fresh
@@ -159,6 +166,14 @@ export class SyncStateManager {
    */
   setAllRemoteShas(shas: Record<string, string>): void {
     this.state.remoteShas = shas;
+  }
+
+  getLocalHash(path: string): LocalHashEntry | undefined {
+    return this.state.localHashes?.[path];
+  }
+
+  setLocalHashes(entries: Record<string, LocalHashEntry>): void {
+    this.state.localHashes = entries;
   }
 
   /**

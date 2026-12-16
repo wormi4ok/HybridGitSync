@@ -138,7 +138,7 @@ export default class HybridGitSyncPlugin extends Plugin {
 
     // Sync on startup
     if (this.settings.syncOnStartup && this.network.isOnline()) {
-      window.setTimeout(() => void this.performSync(), 5000);
+      this.app.workspace.onLayoutReady(() => void this.performSync());
     }
 
     this.log('Plugin loaded', `Platform: ${getPlatformName()}, Backend: ${this.getActiveBackendName()}`);
@@ -379,51 +379,6 @@ export default class HybridGitSyncPlugin extends Plugin {
       return;
     }
 
-    // Check for empty repository and initialize if needed (before sync)
-    if (this.backend instanceof ApiBackend) {
-      try {
-        const isEmpty = await this.backend.isEmptyRepo();
-        if (isEmpty) {
-          const apiBackend = this.backend;
-          const stateManager = apiBackend.getStateManager();
-          await stateManager.load();
-
-          // A repo we previously synced against is now empty - almost always
-          // wiped and recreated. Never auto-initialize on top of a stale
-          // cache: the sync engine would see every cached file as "deleted
-          // remotely" and delete it locally. Ask the user first.
-          if (stateManager.cachedPathCount > 0) {
-            const action = await this.askRemoteResetAction(
-              t('sync.reset.detectedMessage', { count: String(stateManager.cachedPathCount) })
-            );
-            if (action === null) {
-              this.log('Sync aborted: remote repo is empty but sync state exists');
-              return;
-            }
-            // The repo is empty, so both actions converge: clear the stale
-            // cache and rebuild from local via the normal init + sync flow.
-            this.log('Remote reset action chosen:', action);
-            stateManager.clear();
-            await stateManager.save();
-          }
-
-          this.log('Empty repository detected during sync, initializing...');
-          this.showNotice(t('repo.initializing'));
-          const initResult = await this.backend.initializeRepo();
-          if (initResult.success) {
-            this.showNotice(initResult.message);
-            this.log('Repository initialized successfully');
-          } else {
-            this.showNotice(initResult.message);
-            this.logger.warn('Repository initialization failed:', initResult.message);
-            return; // Don't proceed with sync if init failed
-          }
-        }
-      } catch (error) {
-        this.logger.warn('Failed to check empty repo:', error);
-      }
-    }
-
     // Use sync queue (immediate execution, serialized)
     this.log('Enqueuing sync operation...');
     this.syncQueue.enqueueImmediate(async () => {
@@ -435,9 +390,18 @@ export default class HybridGitSyncPlugin extends Plugin {
       this.log('Starting sync...');
 
       try {
-        // If using API backend, check for conflicts first
+        let remote: { tree: Map<string, string>; headSha: string } | undefined;
         if (this.backend instanceof ApiBackend) {
-          const conflicts = await this.checkConflicts();
+          remote = await this.backend.getRemoteTree().catch(() => undefined);
+          if (!remote?.headSha) {
+            if (!await this.prepareEmptyRepo(this.backend)) {
+              this.statusBar.setState('idle');
+              return;
+            }
+            remote = undefined;
+          }
+
+          const conflicts = await this.checkConflicts(remote?.tree);
           if (conflicts.length > 0) {
             this.statusBar.setState('conflict');
             await this.handleConflicts(conflicts);
@@ -445,7 +409,9 @@ export default class HybridGitSyncPlugin extends Plugin {
           }
         }
 
-        const result = await this.backend.sync();
+        const result = this.backend instanceof ApiBackend
+          ? await this.backend.sync(remote)
+          : await this.backend.sync();
 
         // Remote repo was reset/recreated (or the vault was pointed at a new
         // repo) - ask the user how to proceed instead of showing a generic
@@ -520,6 +486,51 @@ export default class HybridGitSyncPlugin extends Plugin {
   }
 
   /**
+   * Initialize the remote when it is empty. Returns false when the sync
+   * must not proceed (user canceled or initialization failed).
+   */
+  private async prepareEmptyRepo(apiBackend: ApiBackend): Promise<boolean> {
+    try {
+      if (!await apiBackend.isEmptyRepo()) return true;
+
+      const stateManager = apiBackend.getStateManager();
+      await stateManager.load();
+
+      // A repo we previously synced against is now empty - almost always
+      // wiped and recreated. Never auto-initialize on top of a stale
+      // cache: the sync engine would see every cached file as "deleted
+      // remotely" and delete it locally. Ask the user first.
+      if (stateManager.cachedPathCount > 0) {
+        const action = await this.askRemoteResetAction(
+          t('sync.reset.detectedMessage', { count: String(stateManager.cachedPathCount) })
+        );
+        if (action === null) {
+          this.log('Sync aborted: remote repo is empty but sync state exists');
+          return false;
+        }
+        // The repo is empty, so both actions converge: clear the stale
+        // cache and rebuild from local via the normal init + sync flow.
+        this.log('Remote reset action chosen:', action);
+        stateManager.clear();
+        await stateManager.save();
+      }
+
+      this.log('Empty repository detected during sync, initializing...');
+      this.showNotice(t('repo.initializing'));
+      const initResult = await apiBackend.initializeRepo();
+      this.showNotice(initResult.message);
+      if (!initResult.success) {
+        this.logger.warn('Repository initialization failed:', initResult.message);
+        return false;
+      }
+      this.log('Repository initialized successfully');
+    } catch (error) {
+      this.logger.warn('Failed to check empty repo:', error);
+    }
+    return true;
+  }
+
+  /**
    * Ask the user how to proceed after detecting that the remote repository
    * was reset/recreated (history unrelated to the last synced state).
    *
@@ -562,7 +573,7 @@ export default class HybridGitSyncPlugin extends Plugin {
    * Check for conflicts before syncing
    * Only returns conflicts where BOTH sides have changed since last sync
    */
-  private async checkConflicts(): Promise<ConflictInfo[]> {
+  private async checkConflicts(prefetchedTree?: Map<string, string>): Promise<ConflictInfo[]> {
     if (!(this.backend instanceof ApiBackend)) return [];
 
     const apiBackend = this.backend;
@@ -582,7 +593,7 @@ export default class HybridGitSyncPlugin extends Plugin {
     const conflicts: ConflictInfo[] = [];
 
     // Get current remote file tree
-    const { tree: remoteMap } = await apiBackend.getRemoteTree();
+    const remoteMap = prefetchedTree ?? (await apiBackend.getRemoteTree()).tree;
 
     // Check each known file
     for (const [path, storedHash] of knownFiles) {
