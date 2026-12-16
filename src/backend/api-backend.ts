@@ -320,10 +320,15 @@ export class ApiBackend extends SyncBackend {
 
     const rules = new GitAttributesRules();
     const candidates = new Set<string>();
+    let complete = true;
 
     // Local files are deliberately NOT filtered by shouldIgnore — the default
     // .* rule is exactly what hides .gitattributes from us.
-    for (const file of localPaths ?? await this.walkLocal('').catch(() => [])) {
+    const localFiles = localPaths ?? await this.walkLocal('').catch(() => {
+      complete = false;
+      return [];
+    });
+    for (const file of localFiles) {
       if (file.split('/').pop() === '.gitattributes') candidates.add(file);
     }
 
@@ -355,13 +360,22 @@ export class ApiBackend extends SyncBackend {
           const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
           rules.addRules(content, dir);
           this.log(`Loaded .gitattributes rules from ${path}`);
+        } else {
+          complete = false;
         }
       } catch (e) {
+        complete = false;
         this.log(`Failed to load ${path}:`, getErrorMessage(e));
       }
     }
 
-    this.gitAttrs = rules;
+    // A partial rule set would hash LFS files as plain blobs and push their
+    // raw bytes over the pointers, so keep the last complete set instead.
+    if (complete || !this.gitAttrs.hasLfsPatterns()) {
+      this.gitAttrs = rules;
+    } else {
+      this.logger.warn('Some .gitattributes files failed to load, keeping previous rules');
+    }
 
     if (this.gitAttrs.hasLfsPatterns()) {
       try {
@@ -3281,6 +3295,9 @@ export class ApiBackend extends SyncBackend {
   private async hashLocalFiles(paths: string[]): Promise<Map<string, string>> {
     const hashes: Array<string | undefined> = new Array(paths.length);
     const nextCache: Record<string, LocalHashEntry> = {};
+    // Racy-git guard: an mtime this recent could hide a same-size edit made
+    // within the filesystem's timestamp granularity, so never cache it.
+    const cacheableBefore = Date.now() - 3000;
     let next = 0;
     let rehashed = 0;
 
@@ -3290,7 +3307,7 @@ export class ApiBackend extends SyncBackend {
         const path = paths[i];
         try {
           const lfs = this.isLfsPath(path);
-          const stat = await this.vault.adapter.stat(path);
+          const stat = await this.vault.adapter.stat(path).catch(() => null);
           const stamp = stat ? `${stat.mtime}:${stat.size}:${lfs ? 'lfs' : 'git'}` : '';
           const cached = this.stateManager.getLocalHash(path);
           let hash = stamp && cached?.stamp === stamp ? cached.hash : undefined;
@@ -3299,7 +3316,7 @@ export class ApiBackend extends SyncBackend {
             rehashed++;
           }
           hashes[i] = hash;
-          if (stamp) nextCache[path] = { stamp, hash };
+          if (stat && stat.mtime < cacheableBefore) nextCache[path] = { stamp, hash };
         } catch { /* skip files that can't be read */ }
       }
     };

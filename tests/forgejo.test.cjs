@@ -288,3 +288,38 @@ test('repeated syncs rebuild .gitattributes rules instead of appending them', as
   assert.equal(api.gitAttrs.rules.length, 1);
   assert.equal(api.isLfsPath('a.png'), true);
 });
+
+test('local hashing still hashes a file when stat fails and never caches a fresh mtime', async () => {
+  const api = backend('forgejo', 'https://git.example.test');
+  const reads = [];
+  api.vault = { ...vault, adapter: {
+    stat: async (path) => {
+      if (path === 'broken.md') throw new Error('stat failed');
+      return { type: 'file', mtime: Date.now(), size: 5 };
+    },
+    read: async (path) => { reads.push(path); return 'hello'; },
+  } };
+
+  const first = await api.hashLocalFiles(['broken.md', 'fresh.md']);
+  assert.deepEqual([...first.keys()], ['broken.md', 'fresh.md']);
+
+  reads.length = 0;
+  await api.hashLocalFiles(['broken.md', 'fresh.md']);
+  assert.deepEqual(reads.sort(), ['broken.md', 'fresh.md']);
+});
+
+test('a failed .gitattributes load keeps the previous LFS rules', async () => {
+  const api = backend('forgejo', 'https://git.example.test');
+  let failRead = false;
+  api.vault = { ...vault, adapter: { read: async (path) => {
+    if (path === '.gitattributes' && failRead) throw new Error('read failed');
+    return path === '.gitattributes' ? '*.png filter=lfs diff=lfs merge=lfs -text\n' : '!.gitattributes\n';
+  } } };
+  await api.loadGitAttributes(new Map(), ['.gitattributes']);
+  assert.equal(api.isLfsPath('a.png'), true);
+
+  failRead = true;
+  api.getFile = async () => { throw new Error('offline'); };
+  await api.loadGitAttributes(new Map(), ['.gitattributes']);
+  assert.equal(api.isLfsPath('a.png'), true);
+});
