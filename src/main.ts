@@ -97,6 +97,7 @@ export default class HybridGitSyncPlugin extends Plugin {
       console.error('[HybridGitSync] Failed to initialize backend:', error);
       this.showNotice(t('notice.initFailed'));
     }
+    this.app.workspace.onLayoutReady(() => void this.startBackend());
 
     // Load gitignore rules
     await this.loadGitignoreRules();
@@ -136,11 +137,6 @@ export default class HybridGitSyncPlugin extends Plugin {
       }
     });
 
-    // Sync on startup
-    if (this.settings.syncOnStartup && this.network.isOnline()) {
-      this.app.workspace.onLayoutReady(() => void this.performSync());
-    }
-
     this.log('Plugin loaded', `Platform: ${getPlatformName()}, Backend: ${this.getActiveBackendName()}`);
   }
 
@@ -160,6 +156,7 @@ export default class HybridGitSyncPlugin extends Plugin {
     await this.saveData(this.settings);
     // Re-init backend when settings change
     await this.initBackend();
+    await this.checkBackend();
     // Update sync queue debounce
     this.syncQueue.setDebounceMs(this.settings.fileChangeDebounce * 1000);
     // Re-apply auto sync config (interval and file-change listeners)
@@ -173,16 +170,14 @@ export default class HybridGitSyncPlugin extends Plugin {
 
     // Determine backend mode
     let useBackend = this.settings.backend;
+    const gitAvailable = useBackend !== 'api' && await this.isGitAvailable();
 
     if (useBackend === 'auto') {
-      // Auto mode: check if git is available
-      useBackend = await this.isGitAvailable() ? 'git' : 'api';
+      useBackend = gitAvailable ? 'git' : 'api';
       this.log('Auto mode: using', useBackend, 'backend');
     }
 
     if (useBackend === 'git') {
-      // Verify git is actually available
-      const gitAvailable = await this.isGitAvailable();
       if (!gitAvailable) {
         this.showNotice(t('notice.gitNotAvailable'));
         this.backend = this.createApiBackend();
@@ -225,6 +220,17 @@ export default class HybridGitSyncPlugin extends Plugin {
     } else {
       this.backend = this.createApiBackend();
     }
+  }
+
+  private async startBackend(): Promise<void> {
+    await this.checkBackend();
+    if (this.settings.syncOnStartup && this.network.isOnline()) {
+      await this.performSync();
+    }
+  }
+
+  private async checkBackend(): Promise<void> {
+    if (!this.backend) return;
 
     // Validate API repo format (must be "owner/repo", not a token or URL)
     if (!this.isApiRemoteUrlValid()) {
@@ -247,7 +253,7 @@ export default class HybridGitSyncPlugin extends Plugin {
       const correctedBranch = this.backend.getBranch();
       if (correctedBranch !== this.settings.branch) {
         this.settings.branch = correctedBranch;
-        await this.saveSettings();
+        await this.saveData(this.settings);
       }
     }
   }

@@ -277,3 +277,14 @@ test('local hashing reuses cached hashes for files whose mtime and size are unch
   assert.equal(second.get('a.md'), blobSha('alpha'));
   assert.equal(second.get('b.md'), blobSha('beta!'));
 });
+
+test('repeated syncs rebuild .gitattributes rules instead of appending them', async () => {
+  const api = backend('forgejo', 'https://git.example.test');
+  const files = { '.gitattributes': '*.png filter=lfs diff=lfs merge=lfs -text\n', '.gitignore': '!.gitattributes\n' };
+  api.vault = { ...vault, adapter: { read: async (path) => files[path] } };
+
+  await api.loadGitAttributes(new Map(), ['.gitattributes']);
+  await api.loadGitAttributes(new Map(), ['.gitattributes']);
+  assert.equal(api.gitAttrs.rules.length, 1);
+  assert.equal(api.isLfsPath('a.png'), true);
+});

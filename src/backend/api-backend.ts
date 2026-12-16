@@ -318,6 +318,7 @@ export class ApiBackend extends SyncBackend {
       return;
     }
 
+    const rules = new GitAttributesRules();
     const candidates = new Set<string>();
 
     // Local files are deliberately NOT filtered by shouldIgnore — the default
@@ -352,13 +353,15 @@ export class ApiBackend extends SyncBackend {
         }
         if (content !== null) {
           const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
-          this.gitAttrs.addRules(content, dir);
+          rules.addRules(content, dir);
           this.log(`Loaded .gitattributes rules from ${path}`);
         }
       } catch (e) {
         this.log(`Failed to load ${path}:`, getErrorMessage(e));
       }
     }
+
+    this.gitAttrs = rules;
 
     if (this.gitAttrs.hasLfsPatterns()) {
       try {
